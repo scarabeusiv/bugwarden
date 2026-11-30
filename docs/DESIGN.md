@@ -1384,6 +1384,70 @@ constraints the model must know.
 | mcp_server_info | — | none | name (CARGO_PKG_NAME) and version (CARGO_PKG_VERSION), the same two the handshake sends; bugzilla server url, transport, and policy summary per I1 |
 | summarize_bug | id | comments | fetches comments (private filtered with include_private=false), returns the summarization prompt text (fixed prompt template); an upstream failure is the fixed line alone — see "Upstream failures of the read tools" |
 
+### Guard pipelines (issue #452)
+
+Step 1 of #452: one row per tool, listing its guard steps in the order the
+handler runs them and its upstream request-count formula. The table is the
+review checklist for the later steps — a step that moves, drops, or gains a
+request must move its row with it. Steps are named after the code that runs
+them (the handlers in `server.rs`, `Guard` in
+`bugwarden-core/src/guard.rs`).
+
+The general shape is key → zero-request refusals → resolve caller → assess
+→ fetch → re-check → projection → scrub → audit notes → serve. Rows record
+the deviations from it: `create_bug` judges the request (`may_create`,
+pure) before any request is made; `download_attachment` fetches metadata
+before it knows which bug to assess, so the caller is resolved after the
+metadata fetch; `update_bug_fields` learns the custom field kinds before
+resolving the caller. Audit noting is interleaved in code — `deny_unless`
+notes its verdict at assessment time, suppression notes land right after
+`disclosable` — and the table places the step at the serve boundary, where
+the record is complete.
+
+Counts are client dispatches through `BugzillaClient::send` (see "Upstream
+accounting"): one `send` is one request however many redirects it follows,
+and a refusal answered without reaching a guard step — an unrouted or
+read-scope-hidden name, the audit fail-mode gate, a missing per-request
+key header — costs zero and is not a row below. A POST or PUT attempted is counted whether
+Bugzilla answers or refuses it; only the guard-denial paths cost less.
+`key` itself never costs a request.
+
+Notation, shared by every row. `W` is the caller-resolution cost: 1 when
+the policy consults identity (`needs_identity()`) through `whoami`, else
+0 — a `declared` identity source costs nothing, and a policy with no
+`created_by_me` rule costs nothing. `assess` is `Guard::assess`: exactly
+one request per distinct id, bounded by `MAX_ASSESS_IDS` (25).
+`disclosable` is `Guard::disclosable`: exactly one batched request whatever
+the ids, padding an empty set against bug id 0. `kinds` is a
+`FieldTypeCache` lookup: one request per 50 names (`LOOKUP_CHUNK`),
+cache-first for reads, afresh for writes. `create_bug`'s prose formula in
+its tool row above is the same sum as its row here, in words.
+
+| tool | guard steps, in order | upstream requests `N` |
+|---|---|---|
+| bug_info | key → empty / too_many_ids / projection-conflict refusals → caller → assess (all ids) → body fetch, Read-granted ids only → assemble_bug_info re-check → projection (or detail strip; `comment_count` always dropped) → disclosable → scrub_bug_links → audit notes → serve | `N = W + D + B + 1`, `D` distinct requested ids (≤ 25), `B` = 1 when any id earned Read else 0; `N = 0` on the three early refusals |
+| bug_history | key → caller → deny_unless (History) → history fetch → kinds, only when the history names a `cf_` field → disclosable → scrub_history → window (head/tail, post-scrub) → audit notes → serve | `N = W + 1` denied; `N = W + 3 + K` served, `K` = ceil(uncached `cf_` names / 50), 0 when none named; `N = W + 2` when the fetch fails. A non-array `history` is served unchanged and unscrubbed at the same count (documented unvetted serve, see its tool row) |
+| bug_comments | key → caller → deny_unless (Comments) → comments fetch → filter_comments (I5) → disclosable (duplicate-marker ids) → scrub_duplicate_markers → window (head/tail/max_comment_chars, post-scrub) → audit notes → serve | `N = W + 1` denied; `N = W + 3` served; `N = W + 2` when the fetch fails |
+| bugs_quicksearch | group_by / predicate-gate refusals → key → caller → quicksearch_window scan → projection → disclosable → scrub_bug_links → audit notes → grouping → serve | `N = W + S + 1` served, `S` scan requests (0 when `limit` = 0, else 1–10); `N = W + S'` when the scan fails after `S'` attempts; `N = 0` on the two early refusals |
+| create_bug | too_many_custom_fields / non-`cf_` key / id-cap refusals → key → may_create (pure, on the rewritten payload) → kinds_fresh, only when `custom_fields` non-empty → caller, only when Bug ID targets exist → assess targets → POST, or the bug-id-0 pad on any refusal → audit notes → serve | `N = K + W + T + 1`, `K` = 1 when `custom_fields` non-empty else 0, `W` = 1 when Bug ID targets exist and the policy consults identity through `whoami` else 0, `T` distinct Bug ID targets; `N = 0` on the three early refusals |
+| add_attachment | key → caller → deny_unless (Attach) → upload-size refusal → POST → audit notes → serve | `N = W + 2` served or upstream-refused; `N = W + 1` denied or oversize |
+| add_comment | key → caller → deny_unless (Comment) → POST → update_response (I14 scrub_update_changes), or upstream_refusal (I2 fixed line plus reach-gated hint) → audit notes → serve | `N = W + 2` served or upstream-refused; `N = W + 1` denied |
+| update_bug_status | key → caller → deny_unless (Status) → PUT → update_response (I14 scrub_update_changes), or upstream_refusal (I2 fixed line plus reach-gated hint) → audit notes → serve | `N = W + 2` served or upstream-refused; `N = W + 1` denied |
+| assign_bug | key → caller → deny_unless (Assign) → PUT → update_response (I14 scrub_update_changes), or upstream_refusal (I2 fixed line plus reach-gated hint) → audit notes → serve | `N = W + 2` served or upstream-refused; `N = W + 1` denied |
+| update_bug_fields | too_many_custom_fields / non-`cf_` key / empty-payload / id-cap refusals → key → kinds_fresh, only when `custom_fields` non-empty → caller → assess (bug + local see_also + custom-field targets) → bug check (Fields) → unassessable refusal → target checks (Summary) → PUT → update_response (I14 scrub_update_changes, with the kinds learned) → audit notes → serve | `N = W + K + A + 1` served, `K` = 1 when `custom_fields` non-empty else 0, `A` distinct ids assessed; `N = W + K + A` on a post-assessment refusal; `N = 0` on the pre-key refusals |
+| update_bug_dependencies | empty-payload refusal → id cap → key → caller → assess (bug + all dependency targets) → bug check (Deps) → target checks (Summary) → self-link refusal → PUT → update_response (I14 scrub_update_changes), or upstream_refusal (I2 fixed line plus the 109 hint alone) → audit notes → serve | `N = W + A + 1` served, `A` distinct ids assessed; `N = W + A` denied or self-linked; `N = 0` on the empty-payload / over-cap refusals |
+| add_cc_to_bug | key → caller → deny_unless (Cc) → PUT → update_response (I14 scrub_update_changes), or upstream_refusal (I2 fixed line plus reach-gated hint) → audit notes → serve | `N = W + 2` served or upstream-refused; `N = W + 1` denied |
+| mark_as_duplicate | key → caller → assess (bug + duplicate_of) → bug check (Status) → target check (Summary) → self-duplicate refusal → PUT → update_response (I14 scrub_update_changes), or upstream_refusal (I2 fixed line plus the 109 hint alone) → audit notes → serve | `N = W + A + 1` served, `A` = 1 when bug_id = duplicate_of else 2; `N = W + A` denied or self-duplicate |
+| list_attachments | key → caller → deny_unless (Attachments) → metadata fetch → filter_attachments (I5) → audit notes → serve | `N = W + 2` served or fetch-failed; `N = W + 1` denied. No disclosable: attachment metadata names no other bug |
+| download_attachment | key → metadata fetch → caller → assess (owning bug, or bug id 0 when no metadata) → attachment_gate (metadata) → blob fetch → bug-id re-check + attachment_gate (blob) → size re-check → windowing (text only, last) → audit notes → serve | `N = W + 2` on every denial before the blob; `N = W + 3` once the blob is fetched (served, blob-fetch failure, a re-check / size refusal after it, or a blob with no data) |
+| bug_url | compute the URL string locally (I8 exception: no key, no fetch) → audit notes → serve | `N = 0`, always — a no-bug-data response, not an omission |
+| bugzilla_server_info | key → version + extensions + time + parameters fetches, sequential, each degrading to a fixed `unavailable` marker → audit notes → serve | `N = 4`, always — each endpoint is attempted once; the call errors only when all four fail |
+| bugzilla_products | key → over-cap refusal → enterable_product_ids, only when no products named → products fetch → projection → audit notes → serve | `N = 0` over cap; `N = 1` named; `N = 2` unnamed, `1` when the enterable leg returns no ids or fails. Unfiltered by design (I16), never policy-filtered |
+| bug_fields | key → over-cap refusal → one bug_fields fetch per named field (sequential, stops at the first failure), or one catalog fetch when none named → projection → audit notes → serve | `N = 0` over cap; `N = 1` unnamed; `N = F` named, `F` = names fetched before the first failure (1–5). A name refused client-side (empty, `.`, `..`, tab/CR/LF, all digits) costs nothing for that name. Unfiltered by design (I16), never policy-filtered |
+| quicksearch_syntax | HTML doc fetch (no key; unauthenticated) → audit notes → serve | `N = 1`, always |
+| mcp_server_info | read the local policy summary (I1: counts only, never rule names or criteria) → audit notes → serve | `N = 0`, always — a no-bug-data response, not an omission |
+| summarize_bug | key → caller → deny_unless (Comments) → comments fetch → filter_comments (I5, private always dropped) → disclosable (duplicate-marker ids) → scrub_duplicate_markers → summarization prompt → audit notes → serve | `N = W + 1` denied; `N = W + 3` served; `N = W + 2` when the fetch fails. Deliberately not windowed |
+
 ### Upstream failures of the write tools (issue #323)
 
 **The rule.** When Bugzilla refuses one of the seven bug-update tools
